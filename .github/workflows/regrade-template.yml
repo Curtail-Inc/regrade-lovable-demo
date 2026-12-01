@@ -82,7 +82,7 @@ on:
         type: string
         default: "https://app.regrade.curtail.com/downloads/latest"
       enable-llm:
-        description: "Enable LLM-powered delta classification (sends delta summaries to LLM provider)"
+        description: "Enable LLM-powered delta classification. Sends the LLM provider endpoint patterns, delta types and JSON paths, counts, matching file names and the first 30,000 characters of the source diff, never delta values"
         required: false
         type: boolean
         default: false
@@ -463,7 +463,11 @@ jobs:
             else
               SENSOR_STATUS=$?
               echo "REGRADE_SENSOR_STATUS=$SENSOR_STATUS" >> "$GITHUB_ENV"
-              regrade_phase_done failed "the sensor exited $SENSOR_STATUS after the stop signal, so the capture may not have been uploaded; its log is above"
+              if [ "$SENSOR_STATUS" = 3 ]; then
+                regrade_phase_done failed "the sensor saved the recording incomplete (exit 3): uploads fell behind the traffic, its disk spool filled and captured requests were lost; its log is above"
+              else
+                regrade_phase_done failed "the sensor exited $SENSOR_STATUS after the stop signal, so the capture may not have been uploaded; its log is above"
+              fi
             fi
           else
             if wait "$PROXY_PID"; then SENSOR_STATUS=0; else SENSOR_STATUS=$?; fi
@@ -521,6 +525,12 @@ jobs:
             # completed is still the newest baseline, so it holds only the
             # requests made before the failure.
             regrade_verdict FAIL "The test command exited $REGRADE_TEST_STATUS, so this job fails. The sensor was stopped afterwards; the capture phase line says whether it finalized, and a completed recording in the read-back holds only the requests made before the failure. Pull requests replay against it until the next run on this branch" \
+              "the Record baseline traffic step log, and the recording summary on this run page"
+          elif [ "${REGRADE_SENSOR_STATUS:-}" = 3 ]; then
+            # Exit 3: the recording was finalized, incomplete. It is the newest
+            # baseline, missing the requests the sensor could not keep, so a
+            # regression in one of those cannot show: a warning, not a failure.
+            regrade_verdict WARN "The sensor saved this baseline incomplete (exit 3): uploads fell behind the traffic and its disk spool filled, so some captured requests were lost and a regression in one of them cannot show. Pull requests replay against what was kept. Give the sensor more upload bandwidth or a larger TMPDIR" \
               "the Record baseline traffic step log, and the recording summary on this run page"
           elif [ -n "${REGRADE_SENSOR_STATUS:-}" ] && [ "$READ_BACK" = ok ] && [ -n "$REC_ID" ] && [ "${ENTRIES:-0}" -gt 0 ] 2>/dev/null; then
             regrade_verdict WARN "The sensor reported an error while stopping (exit $REGRADE_SENSOR_STATUS), but the API holds a completed recording with $ENTRIES entries. Check the sensor's error in the Record baseline traffic step log" \
@@ -943,10 +953,16 @@ jobs:
   #
   # LLM classification (optional, opt-in):
   #   When enable-llm is true and llm-api-key or llm-base-url is set, the
-  #   analyze step sends API response diff summaries to an LLM for
-  #   classification.
-  #   Sensitive field values are redacted automatically, but response structure
-  #   and non-sensitive content are visible to the LLM provider.
+  #   analyze step sends the LLM provider this for classification: each
+  #   endpoint pattern and method with deltas, its delta count, severity and
+  #   classification, the type and JSON path of up to three of its deltas, and
+  #   the names of the changed files that match it. It also sends the first
+  #   30,000 characters of the source diff between the pull request and its
+  #   base branch, so anything committed in that diff reaches the provider.
+  #   Delta values (the recorded and replayed content of a field, header or
+  #   status) are never sent. Endpoint patterns and JSON paths are sent as they
+  #   are, so a value that sits in a URL path segment or serves as an object
+  #   key still reaches the provider.
   #
   #   A locally hosted model keeps that data in your network. Run an
   #   OpenAI-compatible server such as Ollama or vLLM and pass:
@@ -989,6 +1005,11 @@ jobs:
       REGRADE_ENABLE_LLM: ${{ inputs.enable-llm }}
       REGRADE_FAIL_ON_DELTAS: ${{ inputs.fail-on-deltas }}
       REGRADE_INPUT_SOURCE: ${{ inputs.source }}
+      # Picks this run's replay among those tagged with the same commit: the
+      # replay job tags it pipeline=$GITHUB_RUN_ID. A variable rather than a
+      # flag, so an analyzer that predates it ignores it instead of refusing
+      # an unknown flag.
+      REGRADE_PIPELINE: ${{ github.run_id }}
       LLM_API_KEY: ${{ secrets.llm-api-key }}
       # regrade-analyze treats each of these as unset when it is empty.
       LLM_MODEL: ${{ inputs.llm-model }}
@@ -1052,7 +1073,8 @@ jobs:
           regrade_phase "1/1" "analyze" "Sorting the deltas into noise and things needing a human decision, and posting the summary to the pull request"
           set +e
           # The replay's source picks this job's replay among those tagged with
-          # this commit, and its own pull request comment.
+          # this commit, and its own pull request comment. This run's own
+          # replay is picked by REGRADE_PIPELINE, set in the job's env.
           regrade-analyze --output-json regrade-summary/analysis.json \
             ${REGRADE_INPUT_SOURCE:+--source "$REGRADE_INPUT_SOURCE"}
           code=$?
@@ -1077,8 +1099,8 @@ jobs:
                   "the analyze step log on this run page"
                 ;;
               3)
-                regrade_phase_done failed "deltas need a human decision, or no replayed request got a response (exit 3)"
-                regrade_verdict WARN "Deltas need a human decision, or no replayed request got a response; the analyze log's 'Gate failed:' line says which. The gate is off, so this does not block the pull request" \
+                regrade_phase_done failed "deltas need a human decision, or nothing was compared: the replay did not complete, no replayed request got a response, or the replay sent no requests, for example from an empty baseline recording (exit 3)"
+                regrade_verdict WARN "Deltas need a human decision, or nothing was compared: the replay did not complete, no replayed request got a response, or the replay sent no requests, for example from an empty baseline recording; the analyze log's 'Gate failed:' line says which. The gate is off, so this does not block the pull request" \
                   "the ReGrade comment on this pull request"
                 ;;
               *)
@@ -1106,9 +1128,9 @@ jobs:
                 "the analyze step log on this run page"
               ;;
             3)
-              echo "::error::ReGrade gate: deltas need a human decision, or no replayed request got a response"
-              regrade_phase_done failed "deltas need a human decision, or no replayed request got a response (exit 3)"
-              regrade_verdict FAIL "Deltas need a human decision, or no replayed request got a response; the analyze log's 'Gate failed:' line says which. Explain deltas with profile rules or fix the change that caused them. For no response, check that the app under test is running at the replay target" \
+              echo "::error::ReGrade gate: deltas need a human decision, or nothing was compared: the replay did not complete, no replayed request got a response, or the replay sent no requests, for example from an empty baseline recording"
+              regrade_phase_done failed "deltas need a human decision, or nothing was compared: the replay did not complete, no replayed request got a response, or the replay sent no requests, for example from an empty baseline recording (exit 3)"
+              regrade_verdict FAIL "Deltas need a human decision, or nothing was compared: the replay did not complete, no replayed request got a response, or the replay sent no requests, for example from an empty baseline recording; the analyze log's 'Gate failed:' line says which. Explain deltas with profile rules or fix the change that caused them. For no response, check that the app under test is running at the replay target. For no requests, check that the baseline recording holds traffic. For a replay that did not complete, re-run the pipeline" \
                 "the ReGrade comment on this pull request"
               exit 1
               ;;
